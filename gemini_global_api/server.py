@@ -5,6 +5,7 @@ import uuid
 import re
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
+from urllib.parse import urlparse
 
 from .config import CONFIG
 from .models import MODELS, resolve_model
@@ -124,22 +125,33 @@ class GeminiHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         try:
-            if self.path.startswith("/v1") and not self._authorized():
+            path = urlparse(self.path).path
+            if path.startswith("/v1") and not self._authorized():
                 self.send_json({"error": {"message": "invalid api key"}}, 401)
                 return
-            if self.path == "/v1/models":
+            if path == "/v1/models":
                 self.send_json({"object": "list", "data": [
                     {"id": n, "object": "model", "created": 1700000000,
                      "owned_by": "google", "description": c["desc"]}
                     for n, c in MODELS.items()
                 ]})
-            elif self.path.startswith("/v1beta/models"):
+            elif path.startswith("/v1/models/"):
+                model_id = path[len("/v1/models/"):]
+                cfg = MODELS.get(model_id)
+                if cfg:
+                    self.send_json({
+                        "id": model_id, "object": "model", "created": 1700000000,
+                        "owned_by": "google", "description": cfg["desc"],
+                    })
+                else:
+                    self.send_json({"error": {"message": f"model '{model_id}' not found"}}, 404)
+            elif path.startswith("/v1beta/models"):
                 self.send_json({"models": [
                     {"name": f"models/{n}", "displayName": n, "description": c["desc"],
                      "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]}
                     for n, c in MODELS.items()
                 ]})
-            elif self.path == "/":
+            elif path == "/":
                 self.send_json({"status": "ok", "version": __version__, "models": list(MODELS.keys())})
             else:
                 self.send_json({"error": "not found"}, 404)
@@ -148,17 +160,22 @@ class GeminiHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         try:
-            if self.path.startswith("/v1") and not self._authorized():
+            path = urlparse(self.path).path
+            if path.startswith("/v1") and not self._authorized():
                 self.send_json({"error": {"message": "invalid api key"}}, 401)
                 return
             body = self._read_request_body()
-            if self.path == "/v1/chat/completions":
+            if path == "/v1/chat/completions":
                 self._handle_chat(body)
-            elif self.path == "/v1/responses":
+            elif path == "/v1/responses":
                 self._handle_responses(body)
-            elif ":streamGenerateContent" in self.path:
+            elif path == "/v1/messages":
+                self._handle_anthropic_messages(body)
+            elif path == "/v1/messages/count_tokens":
+                self._handle_anthropic_count_tokens(body)
+            elif ":streamGenerateContent" in path:
                 self._handle_google_generate(body, stream=True)
-            elif ":generateContent" in self.path:
+            elif ":generateContent" in path:
                 self._handle_google_generate(body, stream=False)
             else:
                 self.send_json({"error": "not found"}, 404)
@@ -589,6 +606,282 @@ class GeminiHandler(BaseHTTPRequestHandler):
             self.wfile.flush()
         else:
             self.send_json(response_obj)
+
+    # ─── /v1/messages (Anthropic / Claude Code) ───────────────────────────────
+
+    def _send_anthropic_sse(self, event_type: str, data: dict):
+        payload = f"event: {event_type}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode()
+        self.wfile.write(payload)
+        self.wfile.flush()
+
+    def _handle_anthropic_count_tokens(self, body: bytes):
+        req = self._parse_body(body)
+        if req is None:
+            self.send_json({"type": "error", "error": {"type": "invalid_request_error", "message": "invalid JSON"}}, 400)
+            return
+        oai_messages, oai_tools, oai_tool_choice = _anthropic_to_openai(req)
+        prompt, _ = messages_to_prompt(oai_messages, oai_tools, oai_tool_choice)
+        self.send_json({"input_tokens": max(1, len(prompt) // 4)})
+
+    def _handle_anthropic_messages(self, body: bytes):
+        req = self._parse_body(body)
+        if req is None:
+            self.send_json({"type": "error", "error": {"type": "invalid_request_error", "message": "invalid JSON"}}, 400)
+            return
+
+        requested_model = req.get("model") or CONFIG["default_model"]
+        model_name, model_id, think_mode, err, extra_fields = resolve_model(requested_model)
+        if err:
+            self.send_json({"type": "error", "error": {"type": "invalid_request_error", "message": err}}, 400)
+            return
+
+        oai_messages, oai_tools, oai_tool_choice = _anthropic_to_openai(req)
+        prompt, images = messages_to_prompt(oai_messages, oai_tools, oai_tool_choice)
+        if not prompt.strip():
+            self.send_json({"type": "error", "error": {"type": "invalid_request_error", "message": "empty prompt"}}, 400)
+            return
+
+        stream = req.get("stream", False)
+        msg_id = f"msg_{uuid.uuid4().hex[:24]}"
+        resp_model = requested_model or model_name
+        in_tokens = max(1, len(prompt) // 4)
+
+        try:
+            file_refs = _upload_images(images)
+        except RuntimeError as e:
+            self.send_json({"type": "error", "error": {"type": "api_error", "message": f"upstream error: {e}"}}, 502)
+            return
+
+        if stream and (not oai_tools or oai_tool_choice == "none"):
+            try:
+                self._start_sse()
+                self._send_anthropic_sse("message_start", {
+                    "type": "message_start",
+                    "message": {
+                        "id": msg_id, "type": "message", "role": "assistant",
+                        "model": resp_model, "content": [],
+                        "stop_reason": None, "stop_sequence": None,
+                        "usage": {"input_tokens": in_tokens, "output_tokens": 0},
+                    },
+                })
+                self._send_anthropic_sse("content_block_start", {
+                    "type": "content_block_start", "index": 0,
+                    "content_block": {"type": "text", "text": ""},
+                })
+                out_chars = 0
+                for delta in generate_stream(prompt, model_id, think_mode, file_refs, extra_fields):
+                    out_chars += len(delta)
+                    self._send_anthropic_sse("content_block_delta", {
+                        "type": "content_block_delta", "index": 0,
+                        "delta": {"type": "text_delta", "text": delta},
+                    })
+                self._send_anthropic_sse("content_block_stop", {"type": "content_block_stop", "index": 0})
+                self._send_anthropic_sse("message_delta", {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                    "usage": {"output_tokens": max(1, out_chars // 4)},
+                })
+                self._send_anthropic_sse("message_stop", {"type": "message_stop"})
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception as e:
+                log(f"Anthropic stream error: {e}")
+            return
+
+        try:
+            text = generate(prompt, model_id, think_mode, file_refs, extra_fields)
+        except Exception as e:
+            self.send_json({"type": "error", "error": {"type": "api_error", "message": f"upstream error: {e}"}}, 502)
+            return
+
+        tool_calls = None
+        if oai_tools and text and oai_tool_choice != "none":
+            text, tool_calls = parse_tool_calls(text)
+
+        content_blocks = []
+        if text:
+            content_blocks.append({"type": "text", "text": text})
+        if tool_calls:
+            for tc in tool_calls:
+                fn = tc.get("function", {})
+                raw_args = fn.get("arguments", "{}")
+                try:
+                    parsed_input = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+                except (json.JSONDecodeError, TypeError):
+                    parsed_input = {}
+                content_blocks.append({
+                    "type": "tool_use",
+                    "id": tc.get("id", f"toolu_{uuid.uuid4().hex[:12]}"),
+                    "name": fn.get("name", ""),
+                    "input": parsed_input,
+                })
+        if not content_blocks:
+            content_blocks.append({"type": "text", "text": ""})
+
+        stop_reason = "tool_use" if tool_calls else "end_turn"
+        out_tokens = max(1, len(text or "") // 4)
+
+        if stream:
+            try:
+                self._start_sse()
+                self._send_anthropic_sse("message_start", {
+                    "type": "message_start",
+                    "message": {
+                        "id": msg_id, "type": "message", "role": "assistant",
+                        "model": resp_model, "content": [],
+                        "stop_reason": None, "stop_sequence": None,
+                        "usage": {"input_tokens": in_tokens, "output_tokens": 0},
+                    },
+                })
+                for idx, block in enumerate(content_blocks):
+                    if block["type"] == "text":
+                        self._send_anthropic_sse("content_block_start", {
+                            "type": "content_block_start", "index": idx,
+                            "content_block": {"type": "text", "text": ""},
+                        })
+                        if block["text"]:
+                            self._send_anthropic_sse("content_block_delta", {
+                                "type": "content_block_delta", "index": idx,
+                                "delta": {"type": "text_delta", "text": block["text"]},
+                            })
+                        self._send_anthropic_sse("content_block_stop", {"type": "content_block_stop", "index": idx})
+                    elif block["type"] == "tool_use":
+                        self._send_anthropic_sse("content_block_start", {
+                            "type": "content_block_start", "index": idx,
+                            "content_block": {
+                                "type": "tool_use", "id": block["id"],
+                                "name": block["name"], "input": {},
+                            },
+                        })
+                        self._send_anthropic_sse("content_block_delta", {
+                            "type": "content_block_delta", "index": idx,
+                            "delta": {
+                                "type": "input_json_delta",
+                                "partial_json": json.dumps(block["input"], ensure_ascii=False),
+                            },
+                        })
+                        self._send_anthropic_sse("content_block_stop", {"type": "content_block_stop", "index": idx})
+                self._send_anthropic_sse("message_delta", {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+                    "usage": {"output_tokens": out_tokens},
+                })
+                self._send_anthropic_sse("message_stop", {"type": "message_stop"})
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+
+        self.send_json({
+            "id": msg_id,
+            "type": "message",
+            "role": "assistant",
+            "model": resp_model,
+            "content": content_blocks,
+            "stop_reason": stop_reason,
+            "stop_sequence": None,
+            "usage": {"input_tokens": in_tokens, "output_tokens": out_tokens},
+        })
+
+
+def _anthropic_to_openai(req: dict) -> tuple:
+    """Convert an Anthropic Messages request into (messages, tools, tool_choice)."""
+    messages = []
+    system = req.get("system")
+    if isinstance(system, str) and system:
+        messages.append({"role": "system", "content": system})
+    elif isinstance(system, list):
+        sys_text = "\n".join(
+            b.get("text", "") for b in system
+            if isinstance(b, dict) and b.get("type") == "text"
+        )
+        if sys_text:
+            messages.append({"role": "system", "content": sys_text})
+
+    for msg in req.get("messages", []):
+        role = msg.get("role", "user")
+        content = msg.get("content", "")
+        if isinstance(content, str):
+            messages.append({"role": role, "content": content})
+            continue
+        if not isinstance(content, list):
+            continue
+
+        parts = []
+        tool_calls = []
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype == "text":
+                parts.append({"type": "text", "text": block.get("text", "")})
+            elif btype == "image":
+                src = block.get("source", {})
+                if src.get("type") == "base64" and src.get("data"):
+                    mime = src.get("media_type", "image/png")
+                    parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{src['data']}"}})
+                elif src.get("type") == "url" and src.get("url"):
+                    parts.append({"type": "image_url", "image_url": {"url": src["url"]}})
+            elif btype == "tool_use" and role == "assistant":
+                tool_calls.append({
+                    "id": block.get("id", f"call_{len(tool_calls)}"),
+                    "type": "function",
+                    "function": {
+                        "name": block.get("name", ""),
+                        "arguments": json.dumps(block.get("input", {}), ensure_ascii=False),
+                    },
+                })
+            elif btype == "tool_result":
+                if parts:
+                    messages.append({"role": role, "content": parts})
+                    parts = []
+                res_content = block.get("content", "")
+                if isinstance(res_content, list):
+                    res_text = "\n".join(
+                        b.get("text", "") for b in res_content
+                        if isinstance(b, dict) and b.get("type") == "text"
+                    )
+                else:
+                    res_text = str(res_content) if res_content is not None else ""
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": block.get("tool_use_id", ""),
+                    "content": res_text,
+                })
+
+        if role == "assistant" and (parts or tool_calls):
+            text_val = "\n".join(p["text"] for p in parts if p.get("type") == "text")
+            out_msg = {"role": "assistant", "content": text_val or None}
+            if tool_calls:
+                out_msg["tool_calls"] = tool_calls
+            messages.append(out_msg)
+        elif parts:
+            messages.append({"role": role, "content": parts})
+
+    oai_tools = None
+    if req.get("tools"):
+        oai_tools = []
+        for t in req["tools"]:
+            oai_tools.append({
+                "type": "function",
+                "function": {
+                    "name": t.get("name", ""),
+                    "description": t.get("description", ""),
+                    "parameters": t.get("input_schema", {"type": "object", "properties": {}}),
+                },
+            })
+
+    oai_tool_choice = "auto"
+    tc = req.get("tool_choice")
+    if isinstance(tc, dict):
+        tc_type = tc.get("type")
+        if tc_type == "none":
+            oai_tool_choice = "none"
+        elif tc_type == "any":
+            oai_tool_choice = "required"
+        elif tc_type == "tool" and tc.get("name"):
+            oai_tool_choice = {"type": "function", "function": {"name": tc["name"]}}
+
+    return messages, oai_tools, oai_tool_choice
 
 
 class ThreadedServer(ThreadingMixIn, HTTPServer):

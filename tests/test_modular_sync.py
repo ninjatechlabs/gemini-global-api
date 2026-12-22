@@ -440,6 +440,100 @@ class StreamingEndpointTests(unittest.TestCase):
         self.assertEqual(events[4][1]["arguments"], '{"city":"Shanghai"}')
         self.assertEqual(events[-1][1]["response"]["output"][0]["name"], "get_weather")
 
+    def get_json(self, path):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        connection.request("GET", path)
+        response = connection.getresponse()
+        body = response.read().decode()
+        connection.close()
+        return response.status, json.loads(body)
+
+    def test_models_endpoint_supports_query_params(self):
+        status, data = self.get_json("/v1/models?limit=1000")
+
+        self.assertEqual(status, 200)
+        self.assertEqual(data["object"], "list")
+        self.assertTrue(any(m["id"] == "gemini-3.6-flash" for m in data["data"]))
+
+    def test_single_model_lookup(self):
+        status, data = self.get_json("/v1/models/gemini-3.6-flash")
+
+        self.assertEqual(status, 200)
+        self.assertEqual(data["id"], "gemini-3.6-flash")
+
+    def test_anthropic_messages_non_streaming_text_and_tools(self):
+        with mock.patch(
+            "gemini_global_api.server.generate",
+            return_value='```tool_call\n{"name":"read_file","arguments":{"path":"a.py"}}\n```',
+        ):
+            status, _, body = self.post_json(
+                "/v1/messages",
+                {
+                    "model": "claude-sonnet-4-6",
+                    "system": "Be concise.",
+                    "messages": [{"role": "user", "content": "Read a.py"}],
+                    "tools": [{
+                        "name": "read_file",
+                        "description": "Read a file",
+                        "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}},
+                    }],
+                },
+            )
+
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertEqual(data["type"], "message")
+        self.assertEqual(data["stop_reason"], "tool_use")
+        self.assertEqual(data["content"][0]["type"], "tool_use")
+        self.assertEqual(data["content"][0]["name"], "read_file")
+        self.assertEqual(data["content"][0]["input"], {"path": "a.py"})
+
+    def test_anthropic_messages_streaming_sse(self):
+        with mock.patch(
+            "gemini_global_api.server.generate_stream",
+            return_value=iter(["Hello ", "world"]),
+        ):
+            status, headers, body = self.post_json(
+                "/v1/messages",
+                {
+                    "model": "claude-sonnet-4-6",
+                    "messages": [{"role": "user", "content": "Hi"}],
+                    "stream": True,
+                },
+            )
+
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Type"], "text/event-stream")
+        events = _decode_sse(body)
+        self.assertEqual(
+            [e for e, _ in events],
+            [
+                "message_start",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_delta",
+                "content_block_stop",
+                "message_delta",
+                "message_stop",
+            ],
+        )
+        self.assertEqual(events[2][1]["delta"]["text"], "Hello ")
+        self.assertEqual(events[3][1]["delta"]["text"], "world")
+        self.assertEqual(events[5][1]["delta"]["stop_reason"], "end_turn")
+
+    def test_anthropic_count_tokens(self):
+        status, _, body = self.post_json(
+            "/v1/messages/count_tokens",
+            {
+                "model": "claude-sonnet-4-6",
+                "messages": [{"role": "user", "content": "Hello world"}],
+            },
+        )
+
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertGreaterEqual(data["input_tokens"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
