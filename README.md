@@ -28,6 +28,13 @@ pip install httpx
 python gemini_global_api.py
 ```
 
+Or run as a detached background service (Linux/macOS/WSL):
+
+```bash
+./start-gemini-api   # creates config.json if missing and starts in background
+./stop-gemini-api    # stops the background service
+```
+
 Server starts at `http://localhost:8081/v1`.
 
 ## Client Configuration

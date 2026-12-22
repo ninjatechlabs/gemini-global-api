@@ -28,6 +28,13 @@ pip install httpx
 python gemini_global_api.py
 ```
 
+或使用脚本在后台启动服务（Linux/macOS/WSL）：
+
+```bash
+./start-gemini-api   # 若缺少 config.json 会自动创建并后台启动
+./stop-gemini-api    # 停止后台服务
+```
+
 服务启动在 `http://localhost:8081/v1`.
 
 ## 客户端配置
